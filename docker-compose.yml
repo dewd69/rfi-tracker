@@ -29,6 +29,7 @@ services:
       NODE_ENV: development
       DATABASE_URL: postgresql://${POSTGRES_USER:-rfi_user}:${POSTGRES_PASSWORD:-rfi_pass}@db:5432/${POSTGRES_DB:-rfi_tracker}
       CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:5173}
+      JWT_SECRET: ${JWT_SECRET:-dev-super-secret-jwt-key-change-in-production}
     volumes:
       - ./db:/db:ro
       - ./backend/src:/app/src

@@ -5,9 +5,15 @@ import { badRequest } from '../lib/errors.js';
 import { RFI_STATUSES } from '../lib/stateMachine.js';
 import { authenticate, requireRole } from '../middleware/auth.js';
 import {
+  approveRfi,
   createRfi,
   getRfiById,
+  inspectRfi,
   listRfis,
+  partialApproveRfi,
+  rejectRfi,
+  reviseRfi,
+  scheduleRfi,
   submitDraftRfi,
   updateDraftRfi,
 } from '../services/rfiService.js';
@@ -67,12 +73,47 @@ const updateRfiSchema = z
     }
   );
 
-const submitRfiSchema = z
+const optionalVersionBodySchema = z
   .object({
+    expectedVersion: z.number().int().positive().optional(),
     version: z.number().int().positive().optional(),
   })
   .optional()
   .default({});
+
+const expectedVersionSchema = z.object({
+  expectedVersion: z.number().int().positive('expectedVersion must be a positive integer'),
+});
+
+const scheduleRfiSchema = z.object({
+  expectedVersion: z.number().int().positive('expectedVersion must be a positive integer'),
+  scheduledAt: z
+    .string()
+    .trim()
+    .min(1)
+    .refine((val) => !Number.isNaN(new Date(val).getTime()), {
+      message: 'scheduledAt must be a valid ISO date/time string',
+    })
+    .optional(),
+});
+
+const rejectRfiSchema = z.object({
+  expectedVersion: z.number().int().positive('expectedVersion must be a positive integer'),
+  reason: z.string().trim().min(1, 'Decision reason is required'),
+});
+
+const partialApproveRfiSchema = z.object({
+  expectedVersion: z.number().int().positive('expectedVersion must be a positive integer'),
+  reason: z.string().trim().min(1, 'Decision reason is required'),
+  approvedRanges: z
+    .array(
+      z.object({
+        from: chainageInputSchema,
+        to: chainageInputSchema,
+      })
+    )
+    .min(1, 'At least one approved range is required'),
+});
 
 const listQuerySchema = z.object({
   packageCode: z.string().trim().min(1).optional(),
@@ -137,15 +178,121 @@ router.put('/:id', requireRole('contractor'), async (req, res, next) => {
 router.post('/:id/submit', requireRole('contractor'), async (req, res, next) => {
   try {
     const id = uuidParamSchema.parse(req.params.id);
-    const body = submitRfiSchema.parse(req.body ?? {});
+    const body = optionalVersionBodySchema.parse(req.body ?? {});
 
     const rfi = await submitDraftRfi({
       id,
-      version: body.version,
+      expectedVersion: body.expectedVersion ?? body.version,
       user: req.user,
     });
 
     return res.status(200).json({ rfi });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+router.post('/:id/schedule', requireRole('engineer'), async (req, res, next) => {
+  try {
+    const id = uuidParamSchema.parse(req.params.id);
+    const body = scheduleRfiSchema.parse(req.body);
+
+    const rfi = await scheduleRfi({
+      id,
+      user: req.user,
+      expectedVersion: body.expectedVersion,
+      scheduledAt: body.scheduledAt,
+    });
+
+    return res.status(200).json({ rfi });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+router.post('/:id/inspect', requireRole('engineer'), async (req, res, next) => {
+  try {
+    const id = uuidParamSchema.parse(req.params.id);
+    const body = expectedVersionSchema.parse(req.body);
+
+    const rfi = await inspectRfi({
+      id,
+      user: req.user,
+      expectedVersion: body.expectedVersion,
+    });
+
+    return res.status(200).json({ rfi });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+router.post('/:id/approve', requireRole('engineer'), async (req, res, next) => {
+  try {
+    const id = uuidParamSchema.parse(req.params.id);
+    const body = expectedVersionSchema.parse(req.body);
+
+    const rfi = await approveRfi({
+      id,
+      user: req.user,
+      expectedVersion: body.expectedVersion,
+    });
+
+    return res.status(200).json({ rfi });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+router.post('/:id/reject', requireRole('engineer'), async (req, res, next) => {
+  try {
+    const id = uuidParamSchema.parse(req.params.id);
+    const body = rejectRfiSchema.parse(req.body);
+
+    const rfi = await rejectRfi({
+      id,
+      user: req.user,
+      expectedVersion: body.expectedVersion,
+      reason: body.reason,
+    });
+
+    return res.status(200).json({ rfi });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+router.post('/:id/partial-approve', requireRole('engineer'), async (req, res, next) => {
+  try {
+    const id = uuidParamSchema.parse(req.params.id);
+    const body = partialApproveRfiSchema.parse(req.body);
+
+    const rfi = await partialApproveRfi({
+      id,
+      user: req.user,
+      expectedVersion: body.expectedVersion,
+      reason: body.reason,
+      approvedRanges: body.approvedRanges,
+    });
+
+    return res.status(200).json({ rfi });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+router.post('/:id/revise', requireRole('contractor'), async (req, res, next) => {
+  try {
+    const id = uuidParamSchema.parse(req.params.id);
+    const body = optionalVersionBodySchema.parse(req.body ?? {});
+
+    const rfi = await reviseRfi({
+      id,
+      user: req.user,
+      expectedVersion: body.expectedVersion ?? body.version,
+    });
+
+    return res.status(201).json({ rfi });
   } catch (err) {
     return next(err);
   }

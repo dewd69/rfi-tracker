@@ -1,20 +1,51 @@
+/**
+ * WORKFLOW ASSUMPTIONS:
+ * 1. Every transition increments rfis.version by exactly 1.
+ * 2. Any engineer may act on any RFI (no per-engineer assignment). The acting engineer is recorded
+ *    in rfis.engineer_id and in rfi_audit_log.
+ * 3. Final statuses ('Approved', 'Rejected', 'Partly approved') never move again. A rejected
+ *    stretch is corrected through a NEW revision RFI.
+ * 4. If a partial approval leaves two rejected pieces (approved stretch in the middle), each piece
+ *    becomes its own Draft revision with consecutive revision numbers (R1, R2), because rfi_number is unique.
+ */
+
 import pool from '../db.js';
 import { logAudit } from '../lib/audit.js';
 import { formatChainage, validateRange } from '../lib/chainage.js';
 import { badRequest, conflict, forbidden, notFound } from '../lib/errors.js';
+import { planPartialApproval } from '../lib/partialApproval.js';
 import { assertNoOverlap, evaluateRequest } from '../lib/requestRules.js';
 import { formatRfiNumber } from '../lib/rfiNumber.js';
-import { assertTransition, isEditable } from '../lib/stateMachine.js';
+import { assertTransition, isEditable, nextActions } from '../lib/stateMachine.js';
 
 const OPEN_STATUS_LIST = ['Draft', 'Submitted', 'Scheduled', 'Inspected', 'Approved'];
 
-function formatRfiRow(row) {
+function formatRfiRow(row, userRole = null) {
   if (!row) return null;
-  return {
+  const formatted = {
     ...row,
     from_chainage: formatChainage(row.from_m),
     to_chainage: formatChainage(row.to_m),
   };
+
+  if (userRole) {
+    formatted.allowedActions = nextActions(row.status, userRole);
+  }
+
+  return formatted;
+}
+
+function assertExpectedVersion(existing, expectedVersion) {
+  if (
+    expectedVersion !== undefined &&
+    expectedVersion !== null &&
+    existing.version !== expectedVersion
+  ) {
+    throw conflict(
+      `This RFI was just updated by another user and is now '${existing.status}'. Refresh the page and check before acting again.`,
+      'CONCURRENT_UPDATE'
+    );
+  }
 }
 
 async function loadLayerHierarchy(client) {
@@ -47,17 +78,59 @@ async function fetchRfiDetailed(client, id) {
             l.name AS layer_name,
             l.order_index AS layer_order_index,
             cu.name AS contractor_name,
-            eu.name AS engineer_name
+            eu.name AS engineer_name,
+            pr.rfi_number AS parent_rfi_number
      FROM rfis r
      JOIN packages p ON p.id = r.package_id
      JOIN layers l ON l.id = r.layer_id
      JOIN users cu ON cu.id = r.contractor_id
      LEFT JOIN users eu ON eu.id = r.engineer_id
+     LEFT JOIN rfis pr ON pr.id = r.parent_rfi_id
      WHERE r.id = $1`,
     [id]
   );
 
   return res.rows[0] || null;
+}
+
+/**
+ * Fetches all blocking chainage ranges on the same package and layer:
+ * 1) Active/open RFIs (Draft, Submitted, Scheduled, Inspected, Approved)
+ * 2) Non-revoked rfi_approved_ranges (covering approved stretches of 'Partly approved' RFIs)
+ *    excluding RFIs already counted as Approved in step 1 so they are not duplicated.
+ */
+async function fetchBlockingRanges(client, { packageId, layerId, excludeRfiId = null }) {
+  const openRes = await client.query(
+    `SELECT id, rfi_number, from_m, to_m, status
+     FROM rfis
+     WHERE package_id = $1
+       AND layer_id = $2
+       AND ($3::uuid IS NULL OR id <> $3)
+       AND status = ANY($4::text[])`,
+    [packageId, layerId, excludeRfiId, OPEN_STATUS_LIST]
+  );
+
+  const openRows = openRes.rows;
+  const countedRfiIds = openRows.map((row) => row.id);
+
+  const approvedRangesRes = await client.query(
+    `SELECT ar.id,
+            ar.rfi_id,
+            r.rfi_number,
+            ar.from_m,
+            ar.to_m,
+            'Approved'::text AS status
+     FROM rfi_approved_ranges ar
+     JOIN rfis r ON r.id = ar.rfi_id
+     WHERE ar.package_id = $1
+       AND ar.layer_id = $2
+       AND ar.revoked_at IS NULL
+       AND ($3::uuid IS NULL OR ar.rfi_id <> $3)
+       AND NOT (ar.rfi_id = ANY($4::uuid[]))`,
+    [packageId, layerId, excludeRfiId, countedRfiIds]
+  );
+
+  return [...openRows, ...approvedRangesRes.rows];
 }
 
 /**
@@ -96,7 +169,6 @@ export async function createRfi({
     const layer = layers[layerIdx];
     const layerBelow = layerIdx > 0 ? layers[layerIdx - 1] : null;
 
-    // Acquire transaction-scoped advisory lock per (package, layer)
     await client.query('SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))', [
       pkg.id,
       layer.id,
@@ -122,15 +194,10 @@ export async function createRfi({
       revision: 0,
     });
 
-    const openRes = await client.query(
-      `SELECT id, rfi_number, from_m, to_m, status
-       FROM rfis
-       WHERE package_id = $1
-         AND layer_id = $2
-         AND status = ANY($3::text[])`,
-      [pkg.id, layer.id, OPEN_STATUS_LIST]
-    );
-    const openRfis = openRes.rows;
+    const openRfis = await fetchBlockingRanges(client, {
+      packageId: pkg.id,
+      layerId: layer.id,
+    });
 
     if (submit) {
       let approvedBelowRows = [];
@@ -210,15 +277,18 @@ export async function createRfi({
       newValue: {
         rfi_number: insertedRow.rfi_number,
         status: insertedRow.status,
+        version: insertedRow.version,
         from_m: insertedRow.from_m,
         to_m: insertedRow.to_m,
         description: insertedRow.description,
+        acted_by: user.id,
+        acted_at: insertedRow.created_at,
       },
     });
 
     const fullRfi = await fetchRfiDetailed(client, insertedRow.id);
     await client.query('COMMIT');
-    return formatRfiRow(fullRfi);
+    return formatRfiRow(fullRfi, user.role);
   } catch (err) {
     await client.query('ROLLBACK');
     throw err;
@@ -236,21 +306,26 @@ export async function updateDraftRfi({ id, version, fromM, toM, description, use
   try {
     await client.query('BEGIN');
 
-    const existing = await fetchRfiDetailed(client, id);
-    if (!existing) {
+    const lockRes = await client.query('SELECT * FROM rfis WHERE id = $1 FOR UPDATE', [id]);
+    const locked = lockRes.rows[0];
+    if (!locked) {
       throw notFound('RFI not found');
     }
 
-    if (existing.contractor_id !== user.id) {
+    assertExpectedVersion(locked, version);
+
+    if (locked.contractor_id !== user.id) {
       throw forbidden('You can only edit your own RFIs', 'NOT_OWNER');
     }
 
-    if (!isEditable(existing.status)) {
+    if (!isEditable(locked.status)) {
       throw badRequest(
-        `Cannot edit RFI in "${existing.status}" status: only Draft RFIs can be edited`,
+        `Cannot edit RFI in "${locked.status}" status: only Draft RFIs can be edited`,
         'NOT_EDITABLE'
       );
     }
+
+    const existing = await fetchRfiDetailed(client, id);
 
     await client.query('SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))', [
       existing.package_id,
@@ -271,16 +346,12 @@ export async function updateDraftRfi({ id, version, fromM, toM, description, use
       throw badRequest(err.message, 'INVALID_RANGE');
     }
 
-    const openRes = await client.query(
-      `SELECT id, rfi_number, from_m, to_m, status
-       FROM rfis
-       WHERE package_id = $1
-         AND layer_id = $2
-         AND id <> $3
-         AND status = ANY($4::text[])`,
-      [existing.package_id, existing.layer_id, existing.id, OPEN_STATUS_LIST]
-    );
-    assertNoOverlap({ from: nextFromM, to: nextToM }, openRes.rows);
+    const openRfis = await fetchBlockingRanges(client, {
+      packageId: existing.package_id,
+      layerId: existing.layer_id,
+      excludeRfiId: existing.id,
+    });
+    assertNoOverlap({ from: nextFromM, to: nextToM }, openRfis);
 
     let updatedRow;
     try {
@@ -294,13 +365,13 @@ export async function updateDraftRfi({ id, version, fromM, toM, description, use
          WHERE id = $4
            AND version = $5
          RETURNING *`,
-        [nextFromM, nextToM, nextDescription, existing.id, version]
+        [nextFromM, nextToM, nextDescription, existing.id, locked.version]
       );
 
       if (updateRes.rowCount === 0) {
         throw conflict(
-          'RFI has been modified since you loaded it (version conflict). Reload and try again.',
-          'VERSION_CONFLICT'
+          `This RFI was just updated by another user and is now '${existing.status}'. Refresh the page and check before acting again.`,
+          'CONCURRENT_UPDATE'
         );
       }
       updatedRow = updateRes.rows[0];
@@ -320,22 +391,26 @@ export async function updateDraftRfi({ id, version, fromM, toM, description, use
       action: 'UPDATED',
       actorId: user.id,
       oldValue: {
+        status: existing.status,
         from_m: existing.from_m,
         to_m: existing.to_m,
         description: existing.description,
         version: existing.version,
       },
       newValue: {
+        status: updatedRow.status,
         from_m: updatedRow.from_m,
         to_m: updatedRow.to_m,
         description: updatedRow.description,
         version: updatedRow.version,
+        acted_by: user.id,
+        acted_at: updatedRow.updated_at,
       },
     });
 
     const fullRfi = await fetchRfiDetailed(client, existing.id);
     await client.query('COMMIT');
-    return formatRfiRow(fullRfi);
+    return formatRfiRow(fullRfi, user.role);
   } catch (err) {
     await client.query('ROLLBACK');
     throw err;
@@ -347,22 +422,27 @@ export async function updateDraftRfi({ id, version, fromM, toM, description, use
 /**
  * Transitions a contractor's Draft RFI to Submitted after validating prerequisite layers, curing, and overlaps.
  */
-export async function submitDraftRfi({ id, version, user }) {
+export async function submitDraftRfi({ id, expectedVersion, user }) {
   const client = await pool.connect();
 
   try {
     await client.query('BEGIN');
 
-    const existing = await fetchRfiDetailed(client, id);
-    if (!existing) {
+    const lockRes = await client.query('SELECT * FROM rfis WHERE id = $1 FOR UPDATE', [id]);
+    const locked = lockRes.rows[0];
+    if (!locked) {
       throw notFound('RFI not found');
     }
 
-    if (existing.contractor_id !== user.id) {
+    assertExpectedVersion(locked, expectedVersion);
+
+    if (locked.contractor_id !== user.id) {
       throw forbidden('You can only submit your own RFIs', 'NOT_OWNER');
     }
 
-    assertTransition(existing.status, 'Submitted', user.role);
+    assertTransition(locked.status, 'Submitted', user.role);
+
+    const existing = await fetchRfiDetailed(client, id);
 
     await client.query('SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))', [
       existing.package_id,
@@ -386,32 +466,21 @@ export async function submitDraftRfi({ id, version, user }) {
       approvedBelowRows = belowRes.rows;
     }
 
-    const openRes = await client.query(
-      `SELECT id, rfi_number, from_m, to_m, status
-       FROM rfis
-       WHERE package_id = $1
-         AND layer_id = $2
-         AND id <> $3
-         AND status = ANY($4::text[])`,
-      [existing.package_id, existing.layer_id, existing.id, OPEN_STATUS_LIST]
-    );
+    const openRfis = await fetchBlockingRanges(client, {
+      packageId: existing.package_id,
+      layerId: existing.layer_id,
+      excludeRfiId: existing.id,
+    });
 
     evaluateRequest({
       target: { from: existing.from_m, to: existing.to_m },
       layerName: existing.layer_name,
       layerBelowName: layerBelow ? layerBelow.name : null,
       approvedBelowRows,
-      openRfis: openRes.rows,
+      openRfis,
       waitHoursByLayer,
       now: new Date(),
     });
-
-    const params = [existing.id];
-    let versionClause = '';
-    if (version !== undefined) {
-      params.push(version);
-      versionClause = ` AND version = $${params.length}`;
-    }
 
     let updatedRow;
     try {
@@ -420,15 +489,16 @@ export async function submitDraftRfi({ id, version, user }) {
          SET status = 'Submitted',
              version = version + 1,
              updated_at = now()
-         WHERE id = $1${versionClause}
+         WHERE id = $1
+           AND version = $2
          RETURNING *`,
-        params
+        [existing.id, locked.version]
       );
 
       if (updateRes.rowCount === 0) {
         throw conflict(
-          'RFI has been modified since you loaded it (version conflict). Reload and try again.',
-          'VERSION_CONFLICT'
+          `This RFI was just updated by another user and is now '${existing.status}'. Refresh the page and check before acting again.`,
+          'CONCURRENT_UPDATE'
         );
       }
       updatedRow = updateRes.rows[0];
@@ -454,12 +524,687 @@ export async function submitDraftRfi({ id, version, user }) {
       newValue: {
         status: updatedRow.status,
         version: updatedRow.version,
+        acted_by: user.id,
+        acted_at: updatedRow.updated_at,
       },
     });
 
     const fullRfi = await fetchRfiDetailed(client, existing.id);
     await client.query('COMMIT');
-    return formatRfiRow(fullRfi);
+    return formatRfiRow(fullRfi, user.role);
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * Engineer action: Submitted -> Scheduled.
+ */
+export async function scheduleRfi({ id, user, expectedVersion, scheduledAt }) {
+  const client = await pool.connect();
+
+  try {
+    await client.query('BEGIN');
+
+    const lockRes = await client.query('SELECT * FROM rfis WHERE id = $1 FOR UPDATE', [id]);
+    const existing = lockRes.rows[0];
+    if (!existing) {
+      throw notFound('RFI not found');
+    }
+
+    assertExpectedVersion(existing, expectedVersion);
+    assertTransition(existing.status, 'Scheduled', user.role);
+
+    const scheduleDate = scheduledAt ? new Date(scheduledAt) : new Date();
+    if (Number.isNaN(scheduleDate.getTime())) {
+      throw badRequest('Invalid scheduledAt timestamp', 'INVALID_DATE');
+    }
+
+    const updateRes = await client.query(
+      `UPDATE rfis
+       SET status = 'Scheduled',
+           engineer_id = $1,
+           scheduled_at = $2,
+           version = version + 1,
+           updated_at = now()
+       WHERE id = $3
+         AND version = $4
+       RETURNING *`,
+      [user.id, scheduleDate, existing.id, existing.version]
+    );
+
+    if (updateRes.rowCount === 0) {
+      throw conflict(
+        `This RFI was just updated by another user and is now '${existing.status}'. Refresh the page and check before acting again.`,
+        'CONCURRENT_UPDATE'
+      );
+    }
+
+    const updatedRow = updateRes.rows[0];
+
+    await logAudit(client, {
+      entityType: 'rfi',
+      entityId: existing.id,
+      action: 'SCHEDULED',
+      actorId: user.id,
+      oldValue: {
+        status: existing.status,
+        version: existing.version,
+        engineer_id: existing.engineer_id,
+        scheduled_at: existing.scheduled_at,
+      },
+      newValue: {
+        status: updatedRow.status,
+        version: updatedRow.version,
+        engineer_id: updatedRow.engineer_id,
+        scheduled_at: updatedRow.scheduled_at,
+        acted_by: user.id,
+        acted_at: updatedRow.updated_at,
+      },
+    });
+
+    const fullRfi = await fetchRfiDetailed(client, existing.id);
+    await client.query('COMMIT');
+    return formatRfiRow(fullRfi, user.role);
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * Engineer action: Scheduled -> Inspected.
+ */
+export async function inspectRfi({ id, user, expectedVersion }) {
+  const client = await pool.connect();
+
+  try {
+    await client.query('BEGIN');
+
+    const lockRes = await client.query('SELECT * FROM rfis WHERE id = $1 FOR UPDATE', [id]);
+    const existing = lockRes.rows[0];
+    if (!existing) {
+      throw notFound('RFI not found');
+    }
+
+    assertExpectedVersion(existing, expectedVersion);
+    assertTransition(existing.status, 'Inspected', user.role);
+
+    const updateRes = await client.query(
+      `UPDATE rfis
+       SET status = 'Inspected',
+           engineer_id = $1,
+           inspected_at = now(),
+           version = version + 1,
+           updated_at = now()
+       WHERE id = $2
+         AND version = $3
+       RETURNING *`,
+      [user.id, existing.id, existing.version]
+    );
+
+    if (updateRes.rowCount === 0) {
+      throw conflict(
+        `This RFI was just updated by another user and is now '${existing.status}'. Refresh the page and check before acting again.`,
+        'CONCURRENT_UPDATE'
+      );
+    }
+
+    const updatedRow = updateRes.rows[0];
+
+    await logAudit(client, {
+      entityType: 'rfi',
+      entityId: existing.id,
+      action: 'INSPECTED',
+      actorId: user.id,
+      oldValue: {
+        status: existing.status,
+        version: existing.version,
+        engineer_id: existing.engineer_id,
+        inspected_at: existing.inspected_at,
+      },
+      newValue: {
+        status: updatedRow.status,
+        version: updatedRow.version,
+        engineer_id: updatedRow.engineer_id,
+        inspected_at: updatedRow.inspected_at,
+        acted_by: user.id,
+        acted_at: updatedRow.updated_at,
+      },
+    });
+
+    const fullRfi = await fetchRfiDetailed(client, existing.id);
+    await client.query('COMMIT');
+    return formatRfiRow(fullRfi, user.role);
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * Engineer action: Inspected -> Approved.
+ * Inserts a single rfi_approved_ranges row covering the full RFI chainage.
+ */
+export async function approveRfi({ id, user, expectedVersion }) {
+  const client = await pool.connect();
+
+  try {
+    await client.query('BEGIN');
+
+    const lockRes = await client.query('SELECT * FROM rfis WHERE id = $1 FOR UPDATE', [id]);
+    const existing = lockRes.rows[0];
+    if (!existing) {
+      throw notFound('RFI not found');
+    }
+
+    assertExpectedVersion(existing, expectedVersion);
+    assertTransition(existing.status, 'Approved', user.role);
+
+    const updateRes = await client.query(
+      `UPDATE rfis
+       SET status = 'Approved',
+           engineer_id = $1,
+           decided_at = now(),
+           version = version + 1,
+           updated_at = now()
+       WHERE id = $2
+         AND version = $3
+       RETURNING *`,
+      [user.id, existing.id, existing.version]
+    );
+
+    if (updateRes.rowCount === 0) {
+      throw conflict(
+        `This RFI was just updated by another user and is now '${existing.status}'. Refresh the page and check before acting again.`,
+        'CONCURRENT_UPDATE'
+      );
+    }
+
+    const updatedRow = updateRes.rows[0];
+
+    await client.query(
+      `INSERT INTO rfi_approved_ranges (
+         rfi_id,
+         package_id,
+         layer_id,
+         from_m,
+         to_m,
+         approved_at
+       )
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [
+        existing.id,
+        existing.package_id,
+        existing.layer_id,
+        existing.from_m,
+        existing.to_m,
+        updatedRow.decided_at,
+      ]
+    );
+
+    await logAudit(client, {
+      entityType: 'rfi',
+      entityId: existing.id,
+      action: 'APPROVED',
+      actorId: user.id,
+      oldValue: {
+        status: existing.status,
+        version: existing.version,
+        engineer_id: existing.engineer_id,
+      },
+      newValue: {
+        status: updatedRow.status,
+        version: updatedRow.version,
+        engineer_id: updatedRow.engineer_id,
+        approved_range: { from_m: existing.from_m, to_m: existing.to_m },
+        acted_by: user.id,
+        acted_at: updatedRow.decided_at,
+      },
+    });
+
+    const fullRfi = await fetchRfiDetailed(client, existing.id);
+    await client.query('COMMIT');
+    return formatRfiRow(fullRfi, user.role);
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * Engineer action: Inspected -> Rejected (reason required).
+ */
+export async function rejectRfi({ id, user, expectedVersion, reason }) {
+  const client = await pool.connect();
+
+  try {
+    await client.query('BEGIN');
+
+    const lockRes = await client.query('SELECT * FROM rfis WHERE id = $1 FOR UPDATE', [id]);
+    const existing = lockRes.rows[0];
+    if (!existing) {
+      throw notFound('RFI not found');
+    }
+
+    assertExpectedVersion(existing, expectedVersion);
+    assertTransition(existing.status, 'Rejected', user.role, { reason });
+
+    const cleanReason = reason.trim();
+
+    const updateRes = await client.query(
+      `UPDATE rfis
+       SET status = 'Rejected',
+           engineer_id = $1,
+           decided_at = now(),
+           decision_reason = $2,
+           version = version + 1,
+           updated_at = now()
+       WHERE id = $3
+         AND version = $4
+       RETURNING *`,
+      [user.id, cleanReason, existing.id, existing.version]
+    );
+
+    if (updateRes.rowCount === 0) {
+      throw conflict(
+        `This RFI was just updated by another user and is now '${existing.status}'. Refresh the page and check before acting again.`,
+        'CONCURRENT_UPDATE'
+      );
+    }
+
+    const updatedRow = updateRes.rows[0];
+
+    await logAudit(client, {
+      entityType: 'rfi',
+      entityId: existing.id,
+      action: 'REJECTED',
+      actorId: user.id,
+      oldValue: {
+        status: existing.status,
+        version: existing.version,
+        engineer_id: existing.engineer_id,
+      },
+      newValue: {
+        status: updatedRow.status,
+        version: updatedRow.version,
+        engineer_id: updatedRow.engineer_id,
+        decision_reason: updatedRow.decision_reason,
+        acted_by: user.id,
+        acted_at: updatedRow.decided_at,
+      },
+    });
+
+    const fullRfi = await fetchRfiDetailed(client, existing.id);
+    await client.query('COMMIT');
+    return formatRfiRow(fullRfi, user.role);
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * Engineer action: Inspected -> Partly approved (reason required).
+ * Inserts approved ranges and spawns Draft revision RFIs for each rejected piece.
+ */
+export async function partialApproveRfi({
+  id,
+  user,
+  expectedVersion,
+  reason,
+  approvedRanges,
+}) {
+  const client = await pool.connect();
+
+  try {
+    await client.query('BEGIN');
+
+    const lockRes = await client.query('SELECT * FROM rfis WHERE id = $1 FOR UPDATE', [id]);
+    const existing = lockRes.rows[0];
+    if (!existing) {
+      throw notFound('RFI not found');
+    }
+
+    assertExpectedVersion(existing, expectedVersion);
+    assertTransition(existing.status, 'Partly approved', user.role, { reason });
+
+    const plan = planPartialApproval({
+      target: { from: existing.from_m, to: existing.to_m },
+      approved: approvedRanges,
+    });
+
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))', [
+      existing.package_id,
+      existing.layer_id,
+    ]);
+
+    const detailedBefore = await fetchRfiDetailed(client, existing.id);
+    const cleanReason = reason.trim();
+
+    const updateRes = await client.query(
+      `UPDATE rfis
+       SET status = 'Partly approved',
+           engineer_id = $1,
+           decided_at = now(),
+           decision_reason = $2,
+           version = version + 1,
+           updated_at = now()
+       WHERE id = $3
+         AND version = $4
+       RETURNING *`,
+      [user.id, cleanReason, existing.id, existing.version]
+    );
+
+    if (updateRes.rowCount === 0) {
+      throw conflict(
+        `This RFI was just updated by another user and is now '${existing.status}'. Refresh the page and check before acting again.`,
+        'CONCURRENT_UPDATE'
+      );
+    }
+
+    const updatedRow = updateRes.rows[0];
+
+    for (const seg of plan.approvedRanges) {
+      await client.query(
+        `INSERT INTO rfi_approved_ranges (
+           rfi_id,
+           package_id,
+           layer_id,
+           from_m,
+           to_m,
+           approved_at
+         )
+         VALUES ($1, $2, $3, $4, $5, $6)`,
+        [
+          existing.id,
+          existing.package_id,
+          existing.layer_id,
+          seg.from,
+          seg.to,
+          updatedRow.decided_at,
+        ]
+      );
+    }
+
+    const revMaxRes = await client.query(
+      `SELECT COALESCE(MAX(revision), 0) AS max_rev
+       FROM rfis
+       WHERE package_id = $1
+         AND layer_id = $2
+         AND seq = $3`,
+      [existing.package_id, existing.layer_id, existing.seq]
+    );
+    let nextRevision = Number(revMaxRes.rows[0].max_rev) + 1;
+
+    const createdRevisions = [];
+    for (const rejectedPiece of plan.rejectedRanges) {
+      const revRfiNumber = formatRfiNumber({
+        packageCode: detailedBefore.package_code,
+        layerName: detailedBefore.layer_name,
+        seq: existing.seq,
+        revision: nextRevision,
+      });
+
+      const revInsertRes = await client.query(
+        `INSERT INTO rfis (
+           rfi_number,
+           package_id,
+           layer_id,
+           seq,
+           revision,
+           parent_rfi_id,
+           from_m,
+           to_m,
+           status,
+           description,
+           contractor_id
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'Draft', $9, $10)
+         RETURNING *`,
+        [
+          revRfiNumber,
+          existing.package_id,
+          existing.layer_id,
+          existing.seq,
+          nextRevision,
+          existing.id,
+          rejectedPiece.from,
+          rejectedPiece.to,
+          existing.description,
+          existing.contractor_id,
+        ]
+      );
+
+      const createdRev = revInsertRes.rows[0];
+      createdRevisions.push({
+        id: createdRev.id,
+        rfi_number: createdRev.rfi_number,
+        revision: createdRev.revision,
+        from_m: createdRev.from_m,
+        to_m: createdRev.to_m,
+        status: createdRev.status,
+      });
+
+      await logAudit(client, {
+        entityType: 'rfi',
+        entityId: createdRev.id,
+        action: 'CREATED_REVISION',
+        actorId: user.id,
+        oldValue: null,
+        newValue: {
+          rfi_number: createdRev.rfi_number,
+          parent_rfi_id: existing.id,
+          parent_rfi_number: existing.rfi_number,
+          revision: createdRev.revision,
+          status: createdRev.status,
+          from_m: createdRev.from_m,
+          to_m: createdRev.to_m,
+          acted_by: user.id,
+          acted_at: createdRev.created_at,
+        },
+      });
+
+      nextRevision += 1;
+    }
+
+    await logAudit(client, {
+      entityType: 'rfi',
+      entityId: existing.id,
+      action: 'PARTIALLY_APPROVED',
+      actorId: user.id,
+      oldValue: {
+        status: existing.status,
+        version: existing.version,
+        engineer_id: existing.engineer_id,
+      },
+      newValue: {
+        status: updatedRow.status,
+        version: updatedRow.version,
+        engineer_id: updatedRow.engineer_id,
+        decision_reason: updatedRow.decision_reason,
+        approved_ranges: plan.approvedRanges,
+        approved_km: plan.approvedKm,
+        rejected_ranges: plan.rejectedRanges,
+        created_revisions: createdRevisions,
+        acted_by: user.id,
+        acted_at: updatedRow.decided_at,
+      },
+    });
+
+    const fullRfi = await fetchRfiDetailed(client, existing.id);
+    await client.query('COMMIT');
+
+    return {
+      ...formatRfiRow(fullRfi, user.role),
+      approved_ranges: plan.approvedRanges,
+      revisions: createdRevisions,
+    };
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * Contractor action: creates a Draft revision RFI from a Rejected RFI owned by the contractor
+ * when no child revision exists yet.
+ */
+export async function reviseRfi({ id, user, expectedVersion }) {
+  const client = await pool.connect();
+
+  try {
+    await client.query('BEGIN');
+
+    const lockRes = await client.query('SELECT * FROM rfis WHERE id = $1 FOR UPDATE', [id]);
+    const existing = lockRes.rows[0];
+    if (!existing) {
+      throw notFound('RFI not found');
+    }
+
+    assertExpectedVersion(existing, expectedVersion);
+
+    if (user.role !== 'contractor') {
+      throw forbidden(
+        `Role ${user.role} is not allowed to revise an RFI`,
+        'ROLE_NOT_ALLOWED'
+      );
+    }
+
+    if (existing.contractor_id !== user.id) {
+      throw forbidden('You can only revise your own RFIs', 'NOT_OWNER');
+    }
+
+    if (existing.status !== 'Rejected') {
+      throw badRequest(
+        `Cannot revise RFI in "${existing.status}" status: only Rejected RFIs can be revised`,
+        'INVALID_STATUS'
+      );
+    }
+
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))', [
+      existing.package_id,
+      existing.layer_id,
+    ]);
+
+    const childRes = await client.query(
+      `SELECT id, rfi_number
+       FROM rfis
+       WHERE parent_rfi_id = $1
+       LIMIT 1`,
+      [existing.id]
+    );
+
+    if (childRes.rowCount > 0) {
+      throw conflict(
+        `A revision (${childRes.rows[0].rfi_number}) already exists for this RFI`,
+        'REVISION_ALREADY_EXISTS'
+      );
+    }
+
+    const detailedBefore = await fetchRfiDetailed(client, existing.id);
+
+    const revMaxRes = await client.query(
+      `SELECT COALESCE(MAX(revision), 0) + 1 AS next_rev
+       FROM rfis
+       WHERE package_id = $1
+         AND layer_id = $2
+         AND seq = $3`,
+      [existing.package_id, existing.layer_id, existing.seq]
+    );
+    const nextRevision = Number(revMaxRes.rows[0].next_rev);
+
+    const revRfiNumber = formatRfiNumber({
+      packageCode: detailedBefore.package_code,
+      layerName: detailedBefore.layer_name,
+      seq: existing.seq,
+      revision: nextRevision,
+    });
+
+    const revInsertRes = await client.query(
+      `INSERT INTO rfis (
+         rfi_number,
+         package_id,
+         layer_id,
+         seq,
+         revision,
+         parent_rfi_id,
+         from_m,
+         to_m,
+         status,
+         description,
+         contractor_id
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'Draft', $9, $10)
+       RETURNING *`,
+      [
+        revRfiNumber,
+        existing.package_id,
+        existing.layer_id,
+        existing.seq,
+        nextRevision,
+        existing.id,
+        existing.from_m,
+        existing.to_m,
+        existing.description,
+        existing.contractor_id,
+      ]
+    );
+
+    const createdRev = revInsertRes.rows[0];
+
+    await logAudit(client, {
+      entityType: 'rfi',
+      entityId: createdRev.id,
+      action: 'CREATED_REVISION',
+      actorId: user.id,
+      oldValue: null,
+      newValue: {
+        rfi_number: createdRev.rfi_number,
+        parent_rfi_id: existing.id,
+        parent_rfi_number: existing.rfi_number,
+        revision: createdRev.revision,
+        status: createdRev.status,
+        from_m: createdRev.from_m,
+        to_m: createdRev.to_m,
+        acted_by: user.id,
+        acted_at: createdRev.created_at,
+      },
+    });
+
+    await logAudit(client, {
+      entityType: 'rfi',
+      entityId: existing.id,
+      action: 'REVISED',
+      actorId: user.id,
+      oldValue: {
+        status: existing.status,
+        version: existing.version,
+      },
+      newValue: {
+        revision_rfi_id: createdRev.id,
+        revision_rfi_number: createdRev.rfi_number,
+        acted_by: user.id,
+        acted_at: createdRev.created_at,
+      },
+    });
+
+    const fullRevisionRfi = await fetchRfiDetailed(client, createdRev.id);
+    await client.query('COMMIT');
+    return formatRfiRow(fullRevisionRfi, user.role);
   } catch (err) {
     await client.query('ROLLBACK');
     throw err;
@@ -515,11 +1260,11 @@ export async function listRfis({ packageCode, layerName, status, user }) {
     params
   );
 
-  return res.rows.map(formatRfiRow);
+  return res.rows.map((row) => formatRfiRow(row, user.role));
 }
 
 /**
- * Retrieves a single RFI with its immutable audit trail (enforcing contractor ownership).
+ * Retrieves a single RFI with its allowedActions, approved ranges, revision family, and audit trail.
  */
 export async function getRfiById({ id, user }) {
   const rfi = await fetchRfiDetailed(pool, id);
@@ -531,7 +1276,7 @@ export async function getRfiById({ id, user }) {
     throw forbidden('You can only view your own RFIs', 'NOT_OWNER');
   }
 
-  const [auditRes, approvedRes] = await Promise.all([
+  const [auditRes, approvedRes, revisionsRes] = await Promise.all([
     pool.query(
       `SELECT al.id,
               al.entity_type,
@@ -557,13 +1302,50 @@ export async function getRfiById({ id, user }) {
        ORDER BY from_m ASC`,
       [id]
     ),
+    pool.query(
+      `SELECT id,
+              rfi_number,
+              seq,
+              revision,
+              parent_rfi_id,
+              from_m,
+              to_m,
+              status,
+              version,
+              created_at
+       FROM rfis
+       WHERE package_id = $1
+         AND layer_id = $2
+         AND seq = $3
+       ORDER BY revision ASC`,
+      [rfi.package_id, rfi.layer_id, rfi.seq]
+    ),
   ]);
+
+  const approvedRanges = approvedRes.rows.map((row) => ({
+    ...row,
+    from_chainage: formatChainage(row.from_m),
+    to_chainage: formatChainage(row.to_m),
+  }));
+
+  const revisions = revisionsRes.rows.map((row) => ({
+    ...row,
+    from_chainage: formatChainage(row.from_m),
+    to_chainage: formatChainage(row.to_m),
+  }));
+
+  const allowedActions = nextActions(rfi.status, user.role);
 
   return {
     rfi: {
-      ...formatRfiRow(rfi),
-      approved_ranges: approvedRes.rows,
+      ...formatRfiRow(rfi, user.role),
+      allowedActions,
+      approved_ranges: approvedRanges,
+      revisions,
     },
+    allowedActions,
+    approvedRanges,
+    revisions,
     auditTrail: auditRes.rows,
   };
 }

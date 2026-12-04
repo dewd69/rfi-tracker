@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS rfis (
   description text,
   contractor_id uuid NOT NULL REFERENCES users(id),
   engineer_id uuid NULL REFERENCES users(id),
+  submitted_at timestamptz NULL,
   scheduled_at timestamptz NULL,
   inspected_at timestamptz NULL,
   decided_at timestamptz NULL,
@@ -76,6 +77,9 @@ CREATE TABLE IF NOT EXISTS rfis (
     int4range(from_m, to_m) WITH &&
   ) WHERE (status IN ('Draft', 'Submitted', 'Scheduled', 'Inspected', 'Approved'))
 );
+
+ALTER TABLE rfis ADD COLUMN IF NOT EXISTS submitted_at timestamptz;
+UPDATE rfis SET submitted_at = created_at WHERE submitted_at IS NULL AND status <> 'Draft';
 
 CREATE INDEX IF NOT EXISTS idx_rfis_package_layer_status
   ON rfis (package_id, layer_id, status);

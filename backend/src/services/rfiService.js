@@ -12,6 +12,7 @@
 import pool from '../db.js';
 import { logAudit } from '../lib/audit.js';
 import { formatChainage, validateRange } from '../lib/chainage.js';
+import { now as getNow } from '../lib/clock.js';
 import { badRequest, conflict, forbidden, notFound } from '../lib/errors.js';
 import { planPartialApproval } from '../lib/partialApproval.js';
 import { assertNoOverlap, evaluateRequest } from '../lib/requestRules.js';
@@ -71,6 +72,7 @@ async function loadLayerHierarchy(client) {
 async function fetchRfiDetailed(client, id) {
   const res = await client.query(
     `SELECT r.*,
+            COALESCE(r.submitted_at, r.created_at) AS effective_submitted_at,
             p.code AS package_code,
             p.name AS package_name,
             p.start_m AS package_start_m,
@@ -144,6 +146,7 @@ export async function createRfi({
   description = '',
   submit = true,
   user,
+  now = getNow(),
 }) {
   const client = await pool.connect();
 
@@ -220,13 +223,14 @@ export async function createRfi({
         approvedBelowRows,
         openRfis,
         waitHoursByLayer,
-        now: new Date(),
+        now,
       });
     } else {
       assertNoOverlap({ from: fromM, to: toM }, openRfis);
     }
 
     const initialStatus = submit ? 'Submitted' : 'Draft';
+    const submittedAt = submit ? now : null;
 
     let insertedRow;
     try {
@@ -241,9 +245,12 @@ export async function createRfi({
            to_m,
            status,
            description,
-           contractor_id
+           contractor_id,
+           submitted_at,
+           created_at,
+           updated_at
          )
-         VALUES ($1, $2, $3, $4, 0, $5, $6, $7, $8, $9)
+         VALUES ($1, $2, $3, $4, 0, $5, $6, $7, $8, $9, $10, $11, $11)
          RETURNING *`,
         [
           rfiNumber,
@@ -255,6 +262,8 @@ export async function createRfi({
           initialStatus,
           description,
           user.id,
+          submittedAt,
+          now,
         ]
       );
       insertedRow = insertRes.rows[0];
@@ -281,6 +290,7 @@ export async function createRfi({
         from_m: insertedRow.from_m,
         to_m: insertedRow.to_m,
         description: insertedRow.description,
+        submitted_at: insertedRow.submitted_at,
         acted_by: user.id,
         acted_at: insertedRow.created_at,
       },
@@ -300,7 +310,15 @@ export async function createRfi({
 /**
  * Updates an existing Draft RFI owned by the contractor using optimistic locking (`version`).
  */
-export async function updateDraftRfi({ id, version, fromM, toM, description, user }) {
+export async function updateDraftRfi({
+  id,
+  version,
+  fromM,
+  toM,
+  description,
+  user,
+  now = getNow(),
+}) {
   const client = await pool.connect();
 
   try {
@@ -361,11 +379,11 @@ export async function updateDraftRfi({ id, version, fromM, toM, description, use
              to_m = $2,
              description = $3,
              version = version + 1,
-             updated_at = now()
-         WHERE id = $4
-           AND version = $5
+             updated_at = $4
+         WHERE id = $5
+           AND version = $6
          RETURNING *`,
-        [nextFromM, nextToM, nextDescription, existing.id, locked.version]
+        [nextFromM, nextToM, nextDescription, now, existing.id, locked.version]
       );
 
       if (updateRes.rowCount === 0) {
@@ -422,7 +440,7 @@ export async function updateDraftRfi({ id, version, fromM, toM, description, use
 /**
  * Transitions a contractor's Draft RFI to Submitted after validating prerequisite layers, curing, and overlaps.
  */
-export async function submitDraftRfi({ id, expectedVersion, user }) {
+export async function submitDraftRfi({ id, expectedVersion, user, now = getNow() }) {
   const client = await pool.connect();
 
   try {
@@ -479,7 +497,7 @@ export async function submitDraftRfi({ id, expectedVersion, user }) {
       approvedBelowRows,
       openRfis,
       waitHoursByLayer,
-      now: new Date(),
+      now,
     });
 
     let updatedRow;
@@ -487,12 +505,13 @@ export async function submitDraftRfi({ id, expectedVersion, user }) {
       const updateRes = await client.query(
         `UPDATE rfis
          SET status = 'Submitted',
+             submitted_at = $1,
              version = version + 1,
-             updated_at = now()
-         WHERE id = $1
-           AND version = $2
+             updated_at = $1
+         WHERE id = $2
+           AND version = $3
          RETURNING *`,
-        [existing.id, locked.version]
+        [now, existing.id, locked.version]
       );
 
       if (updateRes.rowCount === 0) {
@@ -524,6 +543,7 @@ export async function submitDraftRfi({ id, expectedVersion, user }) {
       newValue: {
         status: updatedRow.status,
         version: updatedRow.version,
+        submitted_at: updatedRow.submitted_at,
         acted_by: user.id,
         acted_at: updatedRow.updated_at,
       },
@@ -543,7 +563,7 @@ export async function submitDraftRfi({ id, expectedVersion, user }) {
 /**
  * Engineer action: Submitted -> Scheduled.
  */
-export async function scheduleRfi({ id, user, expectedVersion, scheduledAt }) {
+export async function scheduleRfi({ id, user, expectedVersion, scheduledAt, now = getNow() }) {
   const client = await pool.connect();
 
   try {
@@ -558,7 +578,7 @@ export async function scheduleRfi({ id, user, expectedVersion, scheduledAt }) {
     assertExpectedVersion(existing, expectedVersion);
     assertTransition(existing.status, 'Scheduled', user.role);
 
-    const scheduleDate = scheduledAt ? new Date(scheduledAt) : new Date();
+    const scheduleDate = scheduledAt ? new Date(scheduledAt) : now;
     if (Number.isNaN(scheduleDate.getTime())) {
       throw badRequest('Invalid scheduledAt timestamp', 'INVALID_DATE');
     }
@@ -569,11 +589,11 @@ export async function scheduleRfi({ id, user, expectedVersion, scheduledAt }) {
            engineer_id = $1,
            scheduled_at = $2,
            version = version + 1,
-           updated_at = now()
-       WHERE id = $3
-         AND version = $4
+           updated_at = $3
+       WHERE id = $4
+         AND version = $5
        RETURNING *`,
-      [user.id, scheduleDate, existing.id, existing.version]
+      [user.id, scheduleDate, now, existing.id, existing.version]
     );
 
     if (updateRes.rowCount === 0) {
@@ -620,7 +640,7 @@ export async function scheduleRfi({ id, user, expectedVersion, scheduledAt }) {
 /**
  * Engineer action: Scheduled -> Inspected.
  */
-export async function inspectRfi({ id, user, expectedVersion }) {
+export async function inspectRfi({ id, user, expectedVersion, now = getNow() }) {
   const client = await pool.connect();
 
   try {
@@ -639,13 +659,13 @@ export async function inspectRfi({ id, user, expectedVersion }) {
       `UPDATE rfis
        SET status = 'Inspected',
            engineer_id = $1,
-           inspected_at = now(),
+           inspected_at = $2,
            version = version + 1,
-           updated_at = now()
-       WHERE id = $2
-         AND version = $3
+           updated_at = $2
+       WHERE id = $3
+         AND version = $4
        RETURNING *`,
-      [user.id, existing.id, existing.version]
+      [user.id, now, existing.id, existing.version]
     );
 
     if (updateRes.rowCount === 0) {
@@ -693,7 +713,7 @@ export async function inspectRfi({ id, user, expectedVersion }) {
  * Engineer action: Inspected -> Approved.
  * Inserts a single rfi_approved_ranges row covering the full RFI chainage.
  */
-export async function approveRfi({ id, user, expectedVersion }) {
+export async function approveRfi({ id, user, expectedVersion, now = getNow() }) {
   const client = await pool.connect();
 
   try {
@@ -712,13 +732,13 @@ export async function approveRfi({ id, user, expectedVersion }) {
       `UPDATE rfis
        SET status = 'Approved',
            engineer_id = $1,
-           decided_at = now(),
+           decided_at = $2,
            version = version + 1,
-           updated_at = now()
-       WHERE id = $2
-         AND version = $3
+           updated_at = $2
+       WHERE id = $3
+         AND version = $4
        RETURNING *`,
-      [user.id, existing.id, existing.version]
+      [user.id, now, existing.id, existing.version]
     );
 
     if (updateRes.rowCount === 0) {
@@ -784,7 +804,7 @@ export async function approveRfi({ id, user, expectedVersion }) {
 /**
  * Engineer action: Inspected -> Rejected (reason required).
  */
-export async function rejectRfi({ id, user, expectedVersion, reason }) {
+export async function rejectRfi({ id, user, expectedVersion, reason, now = getNow() }) {
   const client = await pool.connect();
 
   try {
@@ -805,14 +825,14 @@ export async function rejectRfi({ id, user, expectedVersion, reason }) {
       `UPDATE rfis
        SET status = 'Rejected',
            engineer_id = $1,
-           decided_at = now(),
-           decision_reason = $2,
+           decided_at = $2,
+           decision_reason = $3,
            version = version + 1,
-           updated_at = now()
-       WHERE id = $3
-         AND version = $4
+           updated_at = $2
+       WHERE id = $4
+         AND version = $5
        RETURNING *`,
-      [user.id, cleanReason, existing.id, existing.version]
+      [user.id, now, cleanReason, existing.id, existing.version]
     );
 
     if (updateRes.rowCount === 0) {
@@ -865,6 +885,7 @@ export async function partialApproveRfi({
   expectedVersion,
   reason,
   approvedRanges,
+  now = getNow(),
 }) {
   const client = await pool.connect();
 
@@ -897,14 +918,14 @@ export async function partialApproveRfi({
       `UPDATE rfis
        SET status = 'Partly approved',
            engineer_id = $1,
-           decided_at = now(),
-           decision_reason = $2,
+           decided_at = $2,
+           decision_reason = $3,
            version = version + 1,
-           updated_at = now()
-       WHERE id = $3
-         AND version = $4
+           updated_at = $2
+       WHERE id = $4
+         AND version = $5
        RETURNING *`,
-      [user.id, cleanReason, existing.id, existing.version]
+      [user.id, now, cleanReason, existing.id, existing.version]
     );
 
     if (updateRes.rowCount === 0) {
@@ -969,9 +990,11 @@ export async function partialApproveRfi({
            to_m,
            status,
            description,
-           contractor_id
+           contractor_id,
+           created_at,
+           updated_at
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'Draft', $9, $10)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'Draft', $9, $10, $11, $11)
          RETURNING *`,
         [
           revRfiNumber,
@@ -984,6 +1007,7 @@ export async function partialApproveRfi({
           rejectedPiece.to,
           existing.description,
           existing.contractor_id,
+          now,
         ]
       );
 
@@ -1063,7 +1087,7 @@ export async function partialApproveRfi({
  * Contractor action: creates a Draft revision RFI from a Rejected RFI owned by the contractor
  * when no child revision exists yet.
  */
-export async function reviseRfi({ id, user, expectedVersion }) {
+export async function reviseRfi({ id, user, expectedVersion, now = getNow() }) {
   const client = await pool.connect();
 
   try {
@@ -1146,9 +1170,11 @@ export async function reviseRfi({ id, user, expectedVersion }) {
          to_m,
          status,
          description,
-         contractor_id
+         contractor_id,
+         created_at,
+         updated_at
        )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'Draft', $9, $10)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'Draft', $9, $10, $11, $11)
        RETURNING *`,
       [
         revRfiNumber,
@@ -1161,6 +1187,7 @@ export async function reviseRfi({ id, user, expectedVersion }) {
         existing.to_m,
         existing.description,
         existing.contractor_id,
+        now,
       ]
     );
 
@@ -1244,6 +1271,7 @@ export async function listRfis({ packageCode, layerName, status, user }) {
 
   const res = await pool.query(
     `SELECT r.*,
+            COALESCE(r.submitted_at, r.created_at) AS effective_submitted_at,
             p.code AS package_code,
             p.name AS package_name,
             l.name AS layer_name,

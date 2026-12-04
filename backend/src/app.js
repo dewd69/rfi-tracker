@@ -5,6 +5,7 @@ import healthRouter from './routes/health.js';
 import authRouter from './routes/auth.js';
 import metaRouter from './routes/meta.js';
 import rfisRouter from './routes/rfis.js';
+import progressRouter from './routes/progress.js';
 import { AppError, notFound } from './lib/errors.js';
 
 export function createApp() {
@@ -21,6 +22,7 @@ export function createApp() {
   app.use('/api/auth', authRouter);
   app.use('/api/meta', metaRouter);
   app.use('/api/rfis', rfisRouter);
+  app.use('/api', progressRouter);
 
   app.use((_req, _res, next) => {
     next(notFound('Route not found'));

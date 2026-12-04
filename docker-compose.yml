@@ -19,16 +19,20 @@ services:
 
   backend:
     build:
-      context: ./backend
+      context: .
+      dockerfile: backend/Dockerfile
     container_name: rfi-backend
     restart: unless-stopped
+    command: ["npm", "run", "dev"]
     ports:
       - "4000:4000"
     environment:
       PORT: 4000
       NODE_ENV: development
+      DB_DIR: /db
       DATABASE_URL: postgresql://${POSTGRES_USER:-rfi_user}:${POSTGRES_PASSWORD:-rfi_pass}@db:5432/${POSTGRES_DB:-rfi_tracker}
-      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:5173}
+      DATABASE_SSL: "false"
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173}
       JWT_SECRET: ${JWT_SECRET:-dev-super-secret-jwt-key-change-in-production}
     volumes:
       - ./db:/db:ro

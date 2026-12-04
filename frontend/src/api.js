@@ -4,7 +4,7 @@ export const API_BASE_URL =
   String(rawApiUrl)
     .replace(/\\/g, '')
     .trim()
-    .replace(/\/+$/, '') || 'http://localhost:4000';
+    .replace(/\/+\$/, '') || 'http://localhost:4000';
 
 export const TOKEN_STORAGE_KEY = 'rfi_tracker_token';
 export const USER_STORAGE_KEY = 'rfi_tracker_user';

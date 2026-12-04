@@ -11,18 +11,41 @@ import progressRouter from './routes/progress.js';
 import adminRouter from './routes/admin.js';
 import { AppError, notFound } from './lib/errors.js';
 
+function buildCorsOptions() {
+  const isProd = process.env.NODE_ENV === 'production';
+
+  if (!isProd) {
+    return { origin: true };
+  }
+
+  const rawOrigins = process.env.CORS_ORIGINS || process.env.CORS_ORIGIN || '';
+  const allowedOrigins = rawOrigins
+    .split(',')
+    .map((o) => o.trim().replace(/\/+\$/, ''))
+    .filter(Boolean);
+
+  return {
+    origin(origin, callback) {
+      // Allow server-to-server / curl / health checks with no Origin header
+      if (!origin) {
+        return callback(null, true);
+      }
+      const normalized = origin.replace(/\/+\$/, '');
+      if (allowedOrigins.includes(normalized)) {
+        return callback(null, true);
+      }
+      return callback(new AppError(`Origin "${origin}" is not allowed by CORS`, 403, 'CORS_FORBIDDEN'));
+    },
+  };
+}
+
 export function createApp() {
   const app = express();
 
   app.set('trust proxy', 1);
 
   app.use(helmet());
-
-  app.use(
-    cors({
-      origin: process.env.CORS_ORIGIN || '*',
-    })
-  );
+  app.use(cors(buildCorsOptions()));
 
   // General API rate limit: 300 requests per minute per IP
   const generalLimiter = rateLimit({

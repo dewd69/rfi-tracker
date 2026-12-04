@@ -13,6 +13,7 @@ import Login from './pages/Login.jsx';
 import RfiList from './pages/RfiList.jsx';
 import RfiNew from './pages/RfiNew.jsx';
 import RfiDetail from './pages/RfiDetail.jsx';
+import Dashboard from './pages/Dashboard.jsx';
 
 function ApiHealthFooter() {
   const [apiOk, setApiOk] = useState(null);
@@ -82,49 +83,29 @@ function ProtectedLayout() {
             </NavLink>
 
             <nav className="nav-links">
-              {user.role === 'contractor' && (
-                <>
-                  <NavLink
-                    to="/rfis"
-                    end
-                    className={({ isActive }) => `nav-link ${isActive ? 'active' : ''}`}
-                  >
-                    My RFIs
-                  </NavLink>
-                  <NavLink
-                    to="/rfis/new"
-                    className={({ isActive }) => `nav-link ${isActive ? 'active' : ''}`}
-                  >
-                    New RFI
-                  </NavLink>
-                </>
-              )}
+              <NavLink
+                to="/rfis"
+                end={user.role === 'contractor'}
+                className={({ isActive }) => `nav-link ${isActive ? 'active' : ''}`}
+              >
+                {user.role === 'contractor' ? 'My RFIs' : 'RFIs'}
+              </NavLink>
 
-              {user.role === 'engineer' && (
+              {user.role === 'contractor' && (
                 <NavLink
-                  to="/rfis"
+                  to="/rfis/new"
                   className={({ isActive }) => `nav-link ${isActive ? 'active' : ''}`}
                 >
-                  RFIs
+                  New RFI
                 </NavLink>
               )}
 
-              {(user.role === 'pm' || user.role === 'admin') && (
-                <>
-                  <NavLink
-                    to="/rfis"
-                    className={({ isActive }) => `nav-link ${isActive ? 'active' : ''}`}
-                  >
-                    RFIs
-                  </NavLink>
-                  <NavLink
-                    to="/dashboard"
-                    className={({ isActive }) => `nav-link ${isActive ? 'active' : ''}`}
-                  >
-                    Dashboard
-                  </NavLink>
-                </>
-              )}
+              <NavLink
+                to="/dashboard"
+                className={({ isActive }) => `nav-link ${isActive ? 'active' : ''}`}
+              >
+                Dashboard
+              </NavLink>
             </nav>
           </div>
 
@@ -149,15 +130,6 @@ function ProtectedLayout() {
   );
 }
 
-function DashboardPlaceholder() {
-  return (
-    <section className="card">
-      <h1 className="page-title">Progress & Analytics Dashboard</h1>
-      <p className="page-subtitle">Coming next — layer strip map, plan vs. actual curves, and bottleneck alerts.</p>
-    </section>
-  );
-}
-
 export default function App() {
   return (
     <Routes>
@@ -166,7 +138,7 @@ export default function App() {
         <Route path="/rfis" element={<RfiList />} />
         <Route path="/rfis/new" element={<RfiNew />} />
         <Route path="/rfis/:id" element={<RfiDetail />} />
-        <Route path="/dashboard" element={<DashboardPlaceholder />} />
+        <Route path="/dashboard" element={<Dashboard />} />
       </Route>
       <Route path="*" element={<Navigate to="/rfis" replace />} />
     </Routes>

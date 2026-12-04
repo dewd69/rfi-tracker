@@ -4,6 +4,7 @@ import { apiFetch } from '../api.js';
 import { useAuth } from '../auth.jsx';
 import Banner from '../components/Banner.jsx';
 import StatusBadge from '../components/StatusBadge.jsx';
+import { OVERDUE_INSPECTION_HOURS } from '../constants.js';
 
 const ALL_STATUSES = [
   'Draft',
@@ -15,17 +16,18 @@ const ALL_STATUSES = [
   'Partly approved',
 ];
 
-const FORTY_EIGHT_HOURS_MS = 48 * 60 * 60 * 1000;
+const OVERDUE_THRESHOLD_MS = OVERDUE_INSPECTION_HOURS * 60 * 60 * 1000;
 
 function isOverdue(rfi) {
   if (rfi.status !== 'Submitted' && rfi.status !== 'Scheduled') {
     return false;
   }
-  const createdMs = new Date(rfi.created_at).getTime();
+  const timestamp = rfi.effective_submitted_at || rfi.submitted_at || rfi.created_at;
+  const createdMs = new Date(timestamp).getTime();
   if (Number.isNaN(createdMs)) {
     return false;
   }
-  return Date.now() - createdMs > FORTY_EIGHT_HOURS_MS;
+  return Date.now() - createdMs > OVERDUE_THRESHOLD_MS;
 }
 
 export default function RfiList() {
@@ -115,6 +117,7 @@ export default function RfiList() {
             aria-label="Filter by layer"
             value={layerFilter}
             onChange={(e) => setLayerFilter(e.target.value)}
+            disabled={loading}
           >
             <option value="">All Layers</option>
             {layers.map((layer) => (
@@ -129,6 +132,7 @@ export default function RfiList() {
             aria-label="Filter by status"
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}
+            disabled={loading}
           >
             <option value="">All Statuses</option>
             {ALL_STATUSES.map((status) => (
@@ -142,6 +146,7 @@ export default function RfiList() {
             <button
               type="button"
               className="btn btn-secondary btn-sm"
+              disabled={loading}
               onClick={() => {
                 setLayerFilter('');
                 setStatusFilter('');

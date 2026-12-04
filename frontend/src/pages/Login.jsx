@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Navigate, useNavigate } from 'react-router-dom';
+import { Navigate, useNavigate, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../auth.jsx';
 import Banner from '../components/Banner.jsx';
 
@@ -14,18 +14,32 @@ const DEMO_ACCOUNTS = [
 export default function Login() {
   const { user, token, login } = useAuth();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState(null);
+  const [sessionExpired, setSessionExpired] = useState(
+    () => searchParams.get('expired') === '1'
+  );
 
   if (token && user) {
     return <Navigate to="/rfis" replace />;
   }
 
+  const dismissExpired = () => {
+    setSessionExpired(false);
+    if (searchParams.has('expired')) {
+      const nextParams = new URLSearchParams(searchParams);
+      nextParams.delete('expired');
+      setSearchParams(nextParams, { replace: true });
+    }
+  };
+
   const performLogin = async (loginEmail, loginPassword) => {
     setError(null);
+    dismissExpired();
     setSubmitting(true);
     try {
       await login(loginEmail, loginPassword);
@@ -54,6 +68,14 @@ export default function Login() {
             Layer-gated Request for Inspection & chainage progress system
           </p>
         </div>
+
+        {sessionExpired && (
+          <Banner
+            type="warning"
+            message="Session expired, please log in again"
+            onDismiss={dismissExpired}
+          />
+        )}
 
         {error && (
           <Banner

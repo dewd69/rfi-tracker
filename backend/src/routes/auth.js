@@ -19,6 +19,7 @@ router.post('/login', async (req, res, next) => {
       `SELECT id, name, email, role
        FROM users
        WHERE LOWER(email) = LOWER($1)
+         AND is_active = true
          AND password_hash = crypt($2, password_hash)`,
       [email, password]
     );
@@ -46,24 +47,12 @@ router.post('/login', async (req, res, next) => {
 
 router.get('/me', authenticate, async (req, res, next) => {
   try {
-    const result = await pool.query(
-      `SELECT id, name, email, role
-       FROM users
-       WHERE id = $1`,
-      [req.user.id]
-    );
-
-    const user = result.rows[0];
-    if (!user) {
-      throw new AppError('User account no longer exists', 401, 'UNAUTHORIZED');
-    }
-
     return res.status(200).json({
       user: {
-        id: user.id,
-        name: user.name,
-        email: user.email,
-        role: user.role,
+        id: req.user.id,
+        name: req.user.name,
+        email: req.user.email,
+        role: req.user.role,
       },
     });
   } catch (err) {

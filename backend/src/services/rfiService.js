@@ -7,6 +7,8 @@
  *    stretch is corrected through a NEW revision RFI.
  * 4. If a partial approval leaves two rejected pieces (approved stretch in the middle), each piece
  *    becomes its own Draft revision with consecutive revision numbers (R1, R2), because rfi_number is unique.
+ * 5. Contractors can only access their own RFIs; requesting another contractor's RFI by ID returns 404
+ *    so existence is not leaked.
  */
 
 import pool from '../db.js';
@@ -326,15 +328,11 @@ export async function updateDraftRfi({
 
     const lockRes = await client.query('SELECT * FROM rfis WHERE id = $1 FOR UPDATE', [id]);
     const locked = lockRes.rows[0];
-    if (!locked) {
+    if (!locked || locked.contractor_id !== user.id) {
       throw notFound('RFI not found');
     }
 
     assertExpectedVersion(locked, version);
-
-    if (locked.contractor_id !== user.id) {
-      throw forbidden('You can only edit your own RFIs', 'NOT_OWNER');
-    }
 
     if (!isEditable(locked.status)) {
       throw badRequest(
@@ -448,15 +446,11 @@ export async function submitDraftRfi({ id, expectedVersion, user, now = getNow()
 
     const lockRes = await client.query('SELECT * FROM rfis WHERE id = $1 FOR UPDATE', [id]);
     const locked = lockRes.rows[0];
-    if (!locked) {
+    if (!locked || locked.contractor_id !== user.id) {
       throw notFound('RFI not found');
     }
 
     assertExpectedVersion(locked, expectedVersion);
-
-    if (locked.contractor_id !== user.id) {
-      throw forbidden('You can only submit your own RFIs', 'NOT_OWNER');
-    }
 
     assertTransition(locked.status, 'Submitted', user.role);
 
@@ -1085,21 +1079,13 @@ export async function partialApproveRfi({
 
 /**
  * Contractor action: creates a Draft revision RFI from a Rejected RFI owned by the contractor
- * when no child revision exists yet.
+ * when no child revision exists yet. Returns 404 if RFI does not exist or belongs to another contractor.
  */
 export async function reviseRfi({ id, user, expectedVersion, now = getNow() }) {
   const client = await pool.connect();
 
   try {
     await client.query('BEGIN');
-
-    const lockRes = await client.query('SELECT * FROM rfis WHERE id = $1 FOR UPDATE', [id]);
-    const existing = lockRes.rows[0];
-    if (!existing) {
-      throw notFound('RFI not found');
-    }
-
-    assertExpectedVersion(existing, expectedVersion);
 
     if (user.role !== 'contractor') {
       throw forbidden(
@@ -1108,9 +1094,13 @@ export async function reviseRfi({ id, user, expectedVersion, now = getNow() }) {
       );
     }
 
-    if (existing.contractor_id !== user.id) {
-      throw forbidden('You can only revise your own RFIs', 'NOT_OWNER');
+    const lockRes = await client.query('SELECT * FROM rfis WHERE id = $1 FOR UPDATE', [id]);
+    const existing = lockRes.rows[0];
+    if (!existing || existing.contractor_id !== user.id) {
+      throw notFound('RFI not found');
     }
+
+    assertExpectedVersion(existing, expectedVersion);
 
     if (existing.status !== 'Rejected') {
       throw badRequest(
@@ -1293,6 +1283,7 @@ export async function listRfis({ packageCode, layerName, status, user }) {
 
 /**
  * Retrieves a single RFI with its allowedActions, approved ranges, revision family, and audit trail.
+ * Returns 404 (not 403) when a contractor requests an RFI owned by another contractor.
  */
 export async function getRfiById({ id, user }) {
   const rfi = await fetchRfiDetailed(pool, id);
@@ -1301,7 +1292,7 @@ export async function getRfiById({ id, user }) {
   }
 
   if (user.role === 'contractor' && rfi.contractor_id !== user.id) {
-    throw forbidden('You can only view your own RFIs', 'NOT_OWNER');
+    throw notFound('RFI not found');
   }
 
   const [auditRes, approvedRes, revisionsRes] = await Promise.all([

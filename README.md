@@ -1,17 +1,16 @@
 # RFI Tracker — Road Layer Progress Monitor
 
-Request for Inspection (RFI) workflow and chainage-based layer progression tracker for highway construction (`Embankment → Subgrade → GSB → WMM → DBM → BC`). Chainages are stored as integer metres (`12+300` = `12300`).
+## Overview
 
-## Stack & Rationale
+RFI Tracker is a full-stack Quality Assurance / Quality Control (QA/QC) workflow and chainage-gated progress monitoring application for highway construction. Contractors request inspections on continuous chainage intervals (`km+mmm`), and the system enforces bottom-to-top structural layer prerequisites (`Embankment → Subgrade → GSB → WMM → DBM → BC`), curing wait periods, and non-overlapping active ranges. Site engineers inspect, approve, reject, or partially approve stretches—automatically splitting rejected sub-ranges into Draft revisions—while Project Managers monitor real-time strip maps, cumulative plan-vs-actual curves, and stalled stretches.
 
-- **PostgreSQL 16**: Enforces relational integrity, range overlap checks, and transactional approval rules across chainage intervals.
-- **Node.js 20 + Express (ES Modules)**: Lightweight REST API with native `--watch` support and minimal overhead.
-- **React 18 + Vite**: Fast HMR development server and clean component state for interactive chainage strip maps and RFI forms.
-- **Docker Compose**: Single-command reproducible stack (`db`, `backend`, `frontend`) with health-checked startup ordering.
-- **Jest + Supertest**: Fast unit and HTTP integration tests for backend validation and workflow rules.
+---
 
 ## How to Run
 
-1. Optional: copy environment defaults:
-   ```bash
-   cp .env.example .env
+### 1. Start the Full Stack (Single Command)
+
+```bash
+cd rfi-tracker
+cp .env.example .env
+docker compose up --build

@@ -65,7 +65,7 @@ export async function apiFetch(path, { method = 'GET', body, headers = {}, signa
     if (response.status === 401 && !isLoginEndpoint) {
       clearStoredAuth();
       if (window.location.pathname !== '/login') {
-        window.location.assign('/login');
+        window.location.assign('/login?expired=1');
       }
     }
 

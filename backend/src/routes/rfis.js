@@ -52,7 +52,12 @@ const createRfiSchema = z.object({
   layerName: z.string().trim().min(1, 'layerName is required'),
   from: chainageInputSchema,
   to: chainageInputSchema,
-  description: z.string().trim().max(2000).optional().default(''),
+  description: z
+    .string()
+    .trim()
+    .max(2000, 'Description must be 2000 characters or fewer')
+    .optional()
+    .default(''),
   submit: z.boolean().optional().default(true),
 });
 
@@ -61,7 +66,11 @@ const updateRfiSchema = z
     version: z.number().int().positive('version must be a positive integer'),
     from: chainageInputSchema.optional(),
     to: chainageInputSchema.optional(),
-    description: z.string().trim().max(2000).optional(),
+    description: z
+      .string()
+      .trim()
+      .max(2000, 'Description must be 2000 characters or fewer')
+      .optional(),
   })
   .refine(
     (data) =>
@@ -99,12 +108,20 @@ const scheduleRfiSchema = z.object({
 
 const rejectRfiSchema = z.object({
   expectedVersion: z.number().int().positive('expectedVersion must be a positive integer'),
-  reason: z.string().trim().min(1, 'Decision reason is required'),
+  reason: z
+    .string()
+    .trim()
+    .min(1, 'Decision reason is required')
+    .max(1000, 'Decision reason must be 1000 characters or fewer'),
 });
 
 const partialApproveRfiSchema = z.object({
   expectedVersion: z.number().int().positive('expectedVersion must be a positive integer'),
-  reason: z.string().trim().min(1, 'Decision reason is required'),
+  reason: z
+    .string()
+    .trim()
+    .min(1, 'Decision reason is required')
+    .max(1000, 'Decision reason must be 1000 characters or fewer'),
   approvedRanges: z
     .array(
       z.object({

@@ -14,6 +14,7 @@ import RfiList from './pages/RfiList.jsx';
 import RfiNew from './pages/RfiNew.jsx';
 import RfiDetail from './pages/RfiDetail.jsx';
 import Dashboard from './pages/Dashboard.jsx';
+import AdminUsers from './pages/AdminUsers.jsx';
 
 function ApiHealthFooter() {
   const [apiOk, setApiOk] = useState(null);
@@ -106,6 +107,15 @@ function ProtectedLayout() {
               >
                 Dashboard
               </NavLink>
+
+              {user.role === 'admin' && (
+                <NavLink
+                  to="/admin/users"
+                  className={({ isActive }) => `nav-link ${isActive ? 'active' : ''}`}
+                >
+                  Users
+                </NavLink>
+              )}
             </nav>
           </div>
 
@@ -139,6 +149,7 @@ export default function App() {
         <Route path="/rfis/new" element={<RfiNew />} />
         <Route path="/rfis/:id" element={<RfiDetail />} />
         <Route path="/dashboard" element={<Dashboard />} />
+        <Route path="/admin/users" element={<AdminUsers />} />
       </Route>
       <Route path="*" element={<Navigate to="/rfis" replace />} />
     </Routes>

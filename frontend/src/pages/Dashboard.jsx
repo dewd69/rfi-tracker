@@ -224,6 +224,7 @@ export default function Dashboard() {
 
   // Strip segment click -> load stretch RFIs
   const handleSelectSegment = async (layerName, seg) => {
+    if (loadingStretch) return;
     setSelectedSegment({
       layerName,
       from: seg.from,
@@ -510,7 +511,7 @@ export default function Dashboard() {
     return [...stripData.layers].sort((a, b) => b.orderIndex - a.orderIndex);
   }, [stripData]);
 
-  // 1 km ruler ticks from stripData.start to stripData.end
+  // Ruler ticks: small tick marks every 1 km; labels every 2 km plus always first and last
   const rulerTicks = useMemo(() => {
     if (!stripData) return [];
     const start = stripData.start ?? 0;
@@ -520,12 +521,17 @@ export default function Dashboard() {
 
     const ticks = [];
     for (let m = start; m <= end; m += 1000) {
+      const isFirst = m === start;
+      const isLast = m === end;
+      const isEvenKm = (m - start) % 2000 === 0;
+      const showLabel = isFirst || isLast || isEvenKm;
+
       ticks.push({
         metres: m,
-        label: formatChainage(m),
+        label: showLabel ? formatChainage(m) : '',
         pct: ((m - start) / span) * 100,
-        isFirst: m === start,
-        isLast: m === end,
+        isFirst,
+        isLast,
       });
     }
     return ticks;
@@ -573,6 +579,7 @@ export default function Dashboard() {
           <button
             type="button"
             className="btn btn-danger btn-sm"
+            disabled={loading || refreshing}
             onClick={() => loadAllDashboardData()}
           >
             Retry
@@ -722,7 +729,7 @@ export default function Dashboard() {
                 ) : (
                   <div className="strip-scroll-wrap">
                     <div className="strip-canvas">
-                      {/* 1 km Ruler */}
+                      {/* Ruler: tick marks every 1 km, labels every 2 km + start & end */}
                       <div className="strip-ruler-row">
                         <div className="strip-label-col" style={{ fontSize: '0.75rem', color: '#64748b' }}>
                           Chainage
@@ -736,7 +743,9 @@ export default function Dashboard() {
                               }`}
                               style={{ left: `${tick.pct}%` }}
                             >
-                              <span className="strip-tick-label">{tick.label}</span>
+                              {tick.label && (
+                                <span className="strip-tick-label">{tick.label}</span>
+                              )}
                               <span className="strip-tick-mark" />
                             </div>
                           ))}
@@ -771,6 +780,7 @@ export default function Dashboard() {
                                   <button
                                     key={`${seg.from}-${seg.to}`}
                                     type="button"
+                                    disabled={loadingStretch}
                                     className={`strip-seg strip-seg-${seg.status} ${
                                       isSelected ? 'selected' : ''
                                     }`}
@@ -846,6 +856,7 @@ export default function Dashboard() {
                     <button
                       type="button"
                       className="btn btn-secondary btn-sm"
+                      disabled={loadingStretch}
                       onClick={() => {
                         setSelectedSegment(null);
                         setStretchRfis([]);
@@ -1125,7 +1136,7 @@ export default function Dashboard() {
 
               <section className="card">
                 <h2 className="section-title">
-                  Waiting for inspection over 48 hours
+                  Waiting for inspection over {stuckData?.overdueThresholdHours ?? 48} hours
                 </h2>
 
                 {!stuckData?.waitingInspection?.length ? (
@@ -1347,6 +1358,7 @@ export default function Dashboard() {
                   <button
                     type="button"
                     className="btn btn-secondary btn-sm"
+                    disabled={savingPlan}
                     onClick={handleDownloadTemplate}
                   >
                     Download template
@@ -1358,6 +1370,7 @@ export default function Dashboard() {
                     className="textarea mono"
                     value={csvText}
                     onChange={(e) => setCsvText(e.target.value)}
+                    disabled={savingPlan}
                     placeholder={`layer,month,plannedKm\nGSB,2026-12,1.5\nWMM,2026-12,1.2`}
                   />
                 </div>
@@ -1366,6 +1379,7 @@ export default function Dashboard() {
                   <button
                     type="button"
                     className="btn btn-secondary"
+                    disabled={savingPlan}
                     onClick={handleParseCsv}
                   >
                     Parse CSV into grid

@@ -11,8 +11,11 @@ CREATE TABLE IF NOT EXISTS users (
   email text NOT NULL UNIQUE,
   password_hash text NOT NULL,
   role text NOT NULL CHECK (role IN ('contractor', 'engineer', 'pm', 'admin')),
+  is_active boolean NOT NULL DEFAULT true,
   created_at timestamptz NOT NULL DEFAULT now()
 );
+
+ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active boolean NOT NULL DEFAULT true;
 
 -- 2. Highway contract packages and chainage limits (in integer metres)
 CREATE TABLE IF NOT EXISTS packages (

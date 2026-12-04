@@ -1,28 +1,69 @@
 import express from 'express';
 import cors from 'cors';
+import helmet from 'helmet';
+import rateLimit from 'express-rate-limit';
 import { ZodError } from 'zod';
 import healthRouter from './routes/health.js';
 import authRouter from './routes/auth.js';
 import metaRouter from './routes/meta.js';
 import rfisRouter from './routes/rfis.js';
 import progressRouter from './routes/progress.js';
+import adminRouter from './routes/admin.js';
 import { AppError, notFound } from './lib/errors.js';
 
 export function createApp() {
   const app = express();
+
+  app.set('trust proxy', 1);
+
+  app.use(helmet());
 
   app.use(
     cors({
       origin: process.env.CORS_ORIGIN || '*',
     })
   );
-  app.use(express.json());
+
+  // General API rate limit: 300 requests per minute per IP
+  const generalLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 300,
+    standardHeaders: true,
+    legacyHeaders: false,
+    skip: () => process.env.NODE_ENV === 'test',
+    handler: (_req, res) => {
+      res.status(429).json({
+        error: 'Too many requests from this IP, please try again after one minute.',
+        code: 'RATE_LIMIT_EXCEEDED',
+      });
+    },
+  });
+
+  // Strict login rate limit: 10 attempts per minute per IP
+  const loginLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 10,
+    standardHeaders: true,
+    legacyHeaders: false,
+    skip: () => process.env.NODE_ENV === 'test',
+    handler: (_req, res) => {
+      res.status(429).json({
+        error: 'Too many login attempts from this IP. Please wait 60 seconds before trying again.',
+        code: 'LOGIN_RATE_LIMIT_EXCEEDED',
+      });
+    },
+  });
+
+  app.use(generalLimiter);
+  app.use(express.json({ limit: '100kb' }));
 
   app.use('/api/health', healthRouter);
+  app.use('/api/auth/login', loginLimiter);
   app.use('/api/auth', authRouter);
   app.use('/api/meta', metaRouter);
   app.use('/api/rfis', rfisRouter);
   app.use('/api', progressRouter);
+  app.use('/api/admin', adminRouter);
 
   app.use((_req, _res, next) => {
     next(notFound('Route not found'));
@@ -39,6 +80,13 @@ export function createApp() {
       return res.status(400).json({
         error: message,
         code: 'VALIDATION_ERROR',
+      });
+    }
+
+    if (err?.type === 'entity.too.large') {
+      return res.status(413).json({
+        error: 'Request payload exceeds the 100kb size limit',
+        code: 'PAYLOAD_TOO_LARGE',
       });
     }
 
@@ -60,9 +108,7 @@ export function createApp() {
     const message = isInternal
       ? 'Internal server error'
       : err.message || 'Request failed';
-    const code = isInternal
-      ? 'INTERNAL_ERROR'
-      : err.code || 'ERROR';
+    const code = isInternal ? 'INTERNAL_ERROR' : err.code || 'ERROR';
 
     return res.status(status).json({ error: message, code });
   });
